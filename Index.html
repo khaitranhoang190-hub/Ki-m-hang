@@ -1,0 +1,168 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>App Kiểm Hàng Scan-to-Verify</title>
+    <script src="https://unpkg.com/html5-qrcode"></script>
+    <script src="https://unpkg.com/xlsx/dist/xlsx.full.min.js"></script>
+    <style>
+        body { font-family: Arial, sans-serif; margin: 0; padding: 10px; background-color: #f4f4f9; }
+        .card { background: white; padding: 15px; border-radius: 8px; margin-bottom: 15px; box-shadow: 0 2px 4px rgba(0,0,0,0.1); }
+        h2, h3 { margin-top: 0; color: #333; font-size: 18px; }
+        input, button, textarea { width: 100%; padding: 12px; margin-top: 8px; border-radius: 5px; border: 1px solid #ccc; box-sizing: border-box; font-size: 16px; }
+        button { background-color: #007bff; color: white; border: none; font-weight: bold; }
+        button:active { background-color: #0056b3; }
+        #reader { width: 100%; min-height: 250px; background: #000; border-radius: 5px; overflow: hidden; }
+        .item { padding: 10px; border-bottom: 1px solid #eee; display: flex; justify-content: space-between; align-items: center; }
+        .item:last-child { border-bottom: none; }
+        .status-ok { color: green; font-weight: bold; }
+        .status-missing { color: orange; font-weight: bold; }
+        .status-over { color: red; font-weight: bold; }
+        .stats { display: flex; justify-content: space-between; font-weight: bold; margin-bottom: 10px; font-size: 14px;}
+        .stats div { text-align: center; background: #e9ecef; padding: 10px; border-radius: 5px; width: 30%; }
+        #last-scanned { text-align: center; margin-top: 10px; font-weight: bold; transition: all 0.3s; }
+    </style>
+</head>
+<body>
+
+    <div class="card" id="import-section">
+        <h2>1. Nhập mẫu hàng</h2>
+        <label>Tải lên file Excel (.xlsx):</label>
+        <input type="file" id="excel-file" accept=".xlsx, .xls" />
+        <p style="text-align:center; font-size: 14px; margin: 10px 0;">-- HOẶC --</p>
+        <label>Nhập tay (Mỗi dòng 1 mã sản phẩm):</label>
+        <textarea id="manual-input" rows="4" placeholder="VD: 893123456789"></textarea>
+        <button onclick="loadData()">Xác nhận mẫu & Bắt đầu Scan</button>
+    </div>
+
+    <div class="card" id="scan-section" style="display:none;">
+        <div class="stats">
+            <div>Cần giao<br><span id="total-expected">0</span></div>
+            <div>Đã quét<br><span id="total-scanned">0</span></div>
+            <div>Còn thiếu<br><span id="total-missing">0</span></div>
+        </div>
+        
+        <div id="reader"></div>
+        <div id="last-scanned" style="color: #007bff;">Sẵn sàng quét...</div>
+        
+        <button onclick="finishScan()" style="background-color: #28a745; margin-top: 15px;">Hoàn thành & Đối chiếu</button>
+    </div>
+
+    <div class="card" id="result-section" style="display:none;">
+        <h2>Kết quả kiểm hàng</h2>
+        <div id="result-list"></div>
+        <button onclick="location.reload()" style="background-color: #6c757d; margin-top: 15px;">Làm lại thùng mới</button>
+    </div>
+
+    <script>
+        let inventory = {}; 
+        let html5QrcodeScanner;
+        let isPaused = false; // Biến chặn quét liên tục
+
+        function loadData() {
+            const fileInput = document.getElementById('excel-file').files[0];
+            const manualText = document.getElementById('manual-input').value.trim();
+
+            if (fileInput) {
+                const reader = new FileReader();
+                reader.onload = function(e) {
+                    const data = new Uint8Array(e.target.result);
+                    const workbook = XLSX.read(data, {type: 'array'});
+                    const firstSheet = workbook.Sheets[workbook.SheetNames[0]];
+                    const jsonData = XLSX.utils.sheet_to_json(firstSheet, {header: 1});
+                    jsonData.forEach(row => { if(row[0]) addInventoryItem(row[0].toString().trim()); });
+                    startScannerUI();
+                };
+                reader.readAsArrayBuffer(fileInput);
+            } else if (manualText) {
+                manualText.split('\n').forEach(line => { if(line.trim()) addInventoryItem(line.trim()); });
+                startScannerUI();
+            } else {
+                alert("Vui lòng nhập dữ liệu!");
+            }
+        }
+
+        function addInventoryItem(code) {
+            if (inventory[code]) { inventory[code].expected += 1; } 
+            else { inventory[code] = { expected: 1, scanned: 0 }; }
+        }
+
+        function updateStats() {
+            let expected = 0, scanned = 0;
+            for (let code in inventory) {
+                expected += inventory[code].expected;
+                scanned += inventory[code].scanned;
+            }
+            document.getElementById('total-expected').innerText = expected;
+            document.getElementById('total-scanned').innerText = scanned;
+            document.getElementById('total-missing').innerText = Math.max(0, expected - scanned);
+        }
+
+        function startScannerUI() {
+            document.getElementById('import-section').style.display = 'none';
+            document.getElementById('scan-section').style.display = 'block';
+            updateStats();
+
+            html5QrcodeScanner = new Html5Qrcode("reader");
+            const config = { fps: 15, qrbox: { width: 250, height: 150 } };
+            
+            html5QrcodeScanner.start({ facingMode: "environment" }, config, onScanSuccess)
+            .catch(err => alert("Lỗi Camera: " + err));
+        }
+
+        // HÀM QUAN TRỌNG: Xử lý quét có độ trễ 2 giây
+        function onScanSuccess(decodedText) {
+            if (isPaused) return; // Nếu đang trong 2 giây chờ thì không làm gì cả
+
+            const code = decodedText.trim();
+            isPaused = true; // Bắt đầu trạng thái tạm dừng
+
+            const lastScannedElement = document.getElementById('last-scanned');
+            lastScannedElement.innerText = "Đã nhận: " + code + " (Đợi 2s...)";
+            lastScannedElement.style.color = "#ffc107"; // Đổi màu vàng khi đang đợi
+
+            // Cập nhật số lượng
+            if (inventory[code]) {
+                inventory[code].scanned += 1;
+                if(navigator.vibrate) navigator.vibrate(100); 
+            } else {
+                inventory[code] = { expected: 0, scanned: 1 };
+                if(navigator.vibrate) navigator.vibrate([200, 100, 200]);
+            }
+            
+            updateStats();
+
+            // Thiết lập chờ 2 giây (2000ms) mới mở lại cho quét mã tiếp theo
+            setTimeout(() => {
+                isPaused = false;
+                lastScannedElement.innerText = "Sẵn sàng quét mã tiếp theo";
+                lastScannedElement.style.color = "#007bff";
+            }, 2000);
+        }
+
+        function finishScan() {
+            if(html5QrcodeScanner) html5QrcodeScanner.stop();
+            document.getElementById('scan-section').style.display = 'none';
+            document.getElementById('result-section').style.display = 'block';
+
+            const resultList = document.getElementById('result-list');
+            resultList.innerHTML = '';
+
+            for (let code in inventory) {
+                const item = inventory[code];
+                let status = (item.scanned === item.expected) ? `<span class="status-ok">ĐỦ</span>` : 
+                             (item.scanned < item.expected) ? `<span class="status-missing">THIẾU</span>` : 
+                             `<span class="status-over">DƯ</span>`;
+                
+                resultList.innerHTML += `
+                    <div class="item">
+                        <div>Mã: <strong>${code}</strong></div>
+                        <div>${status} (${item.scanned}/${item.expected})</div>
+                    </div>`;
+            }
+        }
+    </script>
+</body>
+                                                                                                                    </html>
+
